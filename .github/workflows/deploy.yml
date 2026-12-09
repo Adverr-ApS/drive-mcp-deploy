@@ -1,0 +1,174 @@
+# Workflow til Adverr-ApS/drive-mcp-deploy (ADR-007, fase 2).
+# scripts/drive/fase2.sh lægger filen ind som .github/workflows/deploy.yml. Claude har ingen adgang til drive-mcp-deploy.
+#
+# Repoet er offentligt (krævet for "required reviewers" på GitHub Free), så loggen er offentlig:
+# workflowet skriver aldrig drevets ID, tjenestens URL eller projektnummeret i loggen.
+#
+# Sat af fase2.sh (ejer):
+#   Repo-variabler:  DRIVE_MCP_SHA (låst commit i drive-mcp, ændres KUN af ejer), DEPLOYER_SA
+#   Repo-secret:     WIF_PROVIDER (indeholder projektnummeret; secrets maskeres i loggen)
+#   Environment "drive-<område>" (required reviewer = ejer, kun main):
+#     variabel:  MCP_TOKEN_SHA256 (kun hashen; tokenet findes ikke på GitHub)
+#     secrets:   DRIVE_ID, DRIVE_MCP_DEPLOY_KEY (skrivebeskyttet deploy key til drive-mcp)
+# Ingen tredjeparts actions: kun git, ssh, curl, docker og gcloud fra runner-imaget.
+
+name: Deploy drive-mcp
+
+on:
+  workflow_dispatch:
+    inputs:
+      area:
+        description: Forretningsområde
+        type: choice
+        options: [consulting]
+
+permissions: {}
+
+concurrency:
+  group: drive-mcp-${{ inputs.area }}
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: adverr-drive-mcp
+  REGION: europe-north1
+  SOURCE_REPO: git@github.com:Adverr-ApS/drive-mcp.git
+  # GitHubs ed25519-værtsnøgle, fingerprint SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+  GITHUB_HOST_KEY: "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+  OIDC_AUDIENCE: adverr-drive-mcp-deploy
+  DAILY_CALL_LIMIT: "500"
+
+jobs:
+  deploy:
+    name: Udrul drive-mcp-${{ inputs.area }} (kræver ejers godkendelse)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: drive-${{ inputs.area }}
+    permissions:
+      id-token: write
+    env:
+      AREA: ${{ inputs.area }}
+      DRIVE_MCP_SHA: ${{ vars.DRIVE_MCP_SHA }}
+      DEPLOYER_SA: ${{ vars.DEPLOYER_SA }}
+      MCP_TOKEN_SHA256: ${{ vars.MCP_TOKEN_SHA256 }}
+    steps:
+      - name: Tjek konfiguration
+        env:
+          DRIVE_ID: ${{ secrets.DRIVE_ID }}
+          WIF_PROVIDER: ${{ secrets.WIF_PROVIDER }}
+        run: |
+          set -euo pipefail
+          [[ "$AREA" =~ ^[a-z0-9]{2,20}$ ]] || { echo "Ugyldigt område"; exit 1; }
+          [[ "$DRIVE_MCP_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "DRIVE_MCP_SHA er ikke sat korrekt"; exit 1; }
+          [[ "$DRIVE_ID" =~ ^[A-Za-z0-9_-]{10,128}$ ]] || { echo "DRIVE_ID mangler i environment"; exit 1; }
+          [[ "$MCP_TOKEN_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "MCP_TOKEN_SHA256 mangler i environment"; exit 1; }
+          [[ "$WIF_PROVIDER" =~ ^projects/[0-9]+/locations/global/workloadIdentityPools/github/providers/github-oidc$ ]] || { echo "WIF_PROVIDER er ikke sat korrekt"; exit 1; }
+          [[ "$DEPLOYER_SA" == "drive-mcp-deployer@${PROJECT_ID}.iam.gserviceaccount.com" ]] || { echo "DEPLOYER_SA er ikke sat korrekt"; exit 1; }
+          echo "Område: $AREA  Kode: $DRIVE_MCP_SHA"
+
+      - name: Hent låst kode fra drive-mcp
+        env:
+          DEPLOY_KEY: ${{ secrets.DRIVE_MCP_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/deploy_key"; kh="$RUNNER_TEMP/known_hosts"
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          printf '%s\n' "$GITHUB_HOST_KEY" > "$kh"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o UserKnownHostsFile=$kh -o StrictHostKeyChecking=yes -o BatchMode=yes"
+          git init -q src
+          git -C src remote add origin "$SOURCE_REPO"
+          git -C src fetch -q origin main
+          shred -u "$key"
+          # Kun en commit, der er merget til main i drive-mcp (dvs. reviewet af ejer).
+          git -C src merge-base --is-ancestor "$DRIVE_MCP_SHA" FETCH_HEAD \
+            || { echo "DRIVE_MCP_SHA er ikke en del af main i drive-mcp"; exit 1; }
+          git -C src -c advice.detachedHead=false checkout -q "$DRIVE_MCP_SHA"
+          grep -Eq '^FROM [^ ]+@sha256:[0-9a-f]{64}$' src/Dockerfile \
+            || { echo "Dockerfile skal fastlåse basisimaget med digest"; exit 1; }
+          git -C src log -1 --format='Commit: %H %s'
+
+      - name: Test
+        working-directory: src
+        run: python3 -I -m unittest discover -s tests -t .
+
+      - name: Log ind i Google Cloud (Workload Identity Federation, ingen nøgler)
+        env:
+          WIF_PROVIDER: ${{ secrets.WIF_PROVIDER }}
+        run: |
+          set -euo pipefail
+          umask 077
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$OIDC_AUDIENCE" | jq -r .value > "$RUNNER_TEMP/oidc.jwt"
+          # gcloud-output kan indeholde projektnummeret; den vises kun ved fejl, filtreret.
+          q() { "$@" > "$RUNNER_TEMP/gc.log" 2>&1 || { sed -E 's#projects/[0-9]+#projects/<nr>#g' "$RUNNER_TEMP/gc.log"; exit 1; }; }
+          q gcloud iam workload-identity-pools create-cred-config "$WIF_PROVIDER" \
+            --service-account="$DEPLOYER_SA" \
+            --credential-source-file="$RUNNER_TEMP/oidc.jwt" \
+            --output-file="$RUNNER_TEMP/gcp.json" --quiet
+          q gcloud auth login --cred-file="$RUNNER_TEMP/gcp.json" --quiet
+          q gcloud config set project "$PROJECT_ID" --quiet
+          q gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          q gcloud run services list --region="$REGION" --limit=1
+          rm -f "$RUNNER_TEMP/gc.log"
+          echo "Logget ind som deployer"
+
+      - name: Byg og push image
+        working-directory: src
+        run: |
+          set -euo pipefail
+          image="$REGION-docker.pkg.dev/$PROJECT_ID/drive-mcp/drive-mcp:$DRIVE_MCP_SHA"
+          docker build --pull --label "org.opencontainers.image.revision=$DRIVE_MCP_SHA" -t "$image" .
+          docker push --quiet "$image"
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$image")"
+          [[ "$digest" == *@sha256:* ]] || { echo "Ingen digest efter push"; exit 1; }
+          echo "IMAGE=$digest" >> "$GITHUB_ENV"
+          echo "Image: ${digest##*@}"
+
+      - name: Udrul til Cloud Run
+        env:
+          DRIVE_ID: ${{ secrets.DRIVE_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          envfile="$RUNNER_TEMP/env.yaml"
+          printf 'AREA: "%s"\nDRIVE_ID: "%s"\nMCP_TOKEN_SHA256: "%s"\nDAILY_CALL_LIMIT: "%s"\n' \
+            "$AREA" "$DRIVE_ID" "$MCP_TOKEN_SHA256" "$DAILY_CALL_LIMIT" > "$envfile"
+          # Output fra gcloud indeholder tjenestens URL og vises derfor kun ved fejl, filtreret.
+          if ! gcloud run deploy "drive-mcp-$AREA" \
+              --region="$REGION" \
+              --image="$IMAGE" \
+              --service-account="drive-$AREA@$PROJECT_ID.iam.gserviceaccount.com" \
+              --env-vars-file="$envfile" \
+              --no-invoker-iam-check \
+              --ingress=all \
+              --max-instances=1 --min-instances=0 \
+              --concurrency=10 --cpu=1 --memory=256Mi --timeout=60 --port=8080 \
+              --labels="app=drive-mcp,area=$AREA" \
+              --quiet > "$RUNNER_TEMP/deploy.log" 2>&1; then
+            sed -E 's#https://[^ ]+#<url>#g; s#projects/[0-9]+#projects/<nr>#g' "$RUNNER_TEMP/deploy.log"
+            exit 1
+          fi
+          rm -f "$envfile"
+          url="$(gcloud run services describe "drive-mcp-$AREA" --region="$REGION" --format='value(status.url)')"
+          echo "::add-mask::$url"
+          echo "SERVICE_URL=$url" >> "$GITHUB_ENV"
+          echo "Udrullet: drive-mcp-$AREA"
+
+      - name: Røgtest
+        run: |
+          set -euo pipefail
+          body="$(curl -fsS --retry 5 --retry-all-errors --retry-delay 3 "$SERVICE_URL/health")"
+          [[ "$body" == "ok" ]] || { echo "/health svarede ikke ok"; exit 1; }
+          code="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$SERVICE_URL/mcp")"
+          [[ "$code" == "401" ]] || { echo "POST /mcp uden token gav $code, forventet 401"; exit 1; }
+          {
+            echo "### drive-mcp-$AREA udrullet"
+            echo "- Kode: \`$DRIVE_MCP_SHA\`"
+            echo "- \`/health\` = ok, \`/mcp\` uden token = 401"
+            echo "- URL: se Cloud Shell: \`gcloud run services describe drive-mcp-$AREA --region=$REGION --format='value(status.url)'\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Ryd op
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/oidc.jwt" "$RUNNER_TEMP/gcp.json" "$RUNNER_TEMP/env.yaml" "$RUNNER_TEMP/deploy_key" ~/.config/gcloud ~/.docker/config.json
