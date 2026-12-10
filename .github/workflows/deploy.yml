@@ -131,8 +131,13 @@ jobs:
           set -euo pipefail
           umask 077
           envfile="$RUNNER_TEMP/env.yaml"
-          printf 'AREA: "%s"\nDRIVE_ID: "%s"\nMCP_TOKEN_SHA256: "%s"\nDAILY_CALL_LIMIT: "%s"\n' \
-            "$AREA" "$DRIVE_ID" "$MCP_TOKEN_SHA256" "$DAILY_CALL_LIMIT" > "$envfile"
+          # Skriveadgang er fastlagt her, pr. område, og kun efter mainframe ADR-008 §3.
+          case "$AREA" in
+            3kaffetilbud) WRITE_POLICY="adr008" ;;
+            *)            WRITE_POLICY="" ;;
+          esac
+          printf 'AREA: "%s"\nDRIVE_ID: "%s"\nMCP_TOKEN_SHA256: "%s"\nDAILY_CALL_LIMIT: "%s"\nWRITE_POLICY: "%s"\n' \
+            "$AREA" "$DRIVE_ID" "$MCP_TOKEN_SHA256" "$DAILY_CALL_LIMIT" "$WRITE_POLICY" > "$envfile"
           # Output fra gcloud indeholder tjenestens URL og vises derfor kun ved fejl, filtreret.
           if ! gcloud run deploy "drive-mcp-$AREA" \
               --region="$REGION" \
@@ -165,6 +170,7 @@ jobs:
           {
             echo "### drive-mcp-$AREA udrullet"
             echo "- Kode: \`$DRIVE_MCP_SHA\`"
+            if [[ "$AREA" == "3kaffetilbud" ]]; then echo "- Skriveadgang: ADR-008 (WRITE_POLICY=adr008)"; fi
             echo "- \`/health\` = ok, \`/mcp\` uden token = 401"
             echo "- URL: se Cloud Shell: \`gcloud run services describe drive-mcp-$AREA --region=$REGION --format='value(status.url)'\`"
           } >> "$GITHUB_STEP_SUMMARY"
