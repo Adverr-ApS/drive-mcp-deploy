@@ -20,7 +20,7 @@ on:
       area:
         description: Forretningsområde
         type: choice
-        options: [consulting]
+        options: [consulting, 3kaffetilbud]
 
 permissions: {}
 
