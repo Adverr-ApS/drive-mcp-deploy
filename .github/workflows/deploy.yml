@@ -9,6 +9,8 @@
 #   Repo-secret:     WIF_PROVIDER (indeholder projektnummeret; secrets maskeres i loggen)
 #   Environment "drive-<område>" (required reviewer = ejer, kun main):
 #     variabel:  MCP_TOKEN_SHA256 (kun hashen; tokenet findes ikke på GitHub)
+#     variabel:  INTAKE_TOKEN_SHA256 (kun 3kaffetilbud: hashen af formularens token, der kun kan oprette
+#                nye sager; ADR-008 tilføjelse 2026-12-11 §2. Mangler den, udrulles uden formularadgang)
 #     secrets:   DRIVE_ID, DRIVE_MCP_DEPLOY_KEY (skrivebeskyttet deploy key til drive-mcp)
 # Ingen tredjeparts actions: kun git, ssh, curl, docker og gcloud fra runner-imaget.
 
@@ -50,6 +52,7 @@ jobs:
       DRIVE_MCP_SHA: ${{ vars.DRIVE_MCP_SHA }}
       DEPLOYER_SA: ${{ vars.DEPLOYER_SA }}
       MCP_TOKEN_SHA256: ${{ vars.MCP_TOKEN_SHA256 }}
+      INTAKE_TOKEN_SHA256: ${{ vars.INTAKE_TOKEN_SHA256 }}
     steps:
       - name: Tjek konfiguration
         env:
@@ -61,6 +64,11 @@ jobs:
           [[ "$DRIVE_MCP_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "DRIVE_MCP_SHA er ikke sat korrekt"; exit 1; }
           [[ "$DRIVE_ID" =~ ^[A-Za-z0-9_-]{10,128}$ ]] || { echo "DRIVE_ID mangler i environment"; exit 1; }
           [[ "$MCP_TOKEN_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "MCP_TOKEN_SHA256 mangler i environment"; exit 1; }
+          if [[ -n "$INTAKE_TOKEN_SHA256" ]]; then
+            [[ "$AREA" == "3kaffetilbud" ]] || { echo "INTAKE_TOKEN_SHA256 er kun tilladt for 3kaffetilbud"; exit 1; }
+            [[ "$INTAKE_TOKEN_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "INTAKE_TOKEN_SHA256 er ikke 64 hex-tegn"; exit 1; }
+            [[ "$INTAKE_TOKEN_SHA256" != "$MCP_TOKEN_SHA256" ]] || { echo "Formularens token skal være et andet end agentens"; exit 1; }
+          fi
           [[ "$WIF_PROVIDER" =~ ^projects/[0-9]+/locations/global/workloadIdentityPools/github/providers/github-oidc$ ]] || { echo "WIF_PROVIDER er ikke sat korrekt"; exit 1; }
           [[ "$DEPLOYER_SA" == "drive-mcp-deployer@${PROJECT_ID}.iam.gserviceaccount.com" ]] || { echo "DEPLOYER_SA er ikke sat korrekt"; exit 1; }
           echo "Område: $AREA  Kode: $DRIVE_MCP_SHA"
@@ -138,6 +146,11 @@ jobs:
           esac
           printf 'AREA: "%s"\nDRIVE_ID: "%s"\nMCP_TOKEN_SHA256: "%s"\nDAILY_CALL_LIMIT: "%s"\nWRITE_POLICY: "%s"\n' \
             "$AREA" "$DRIVE_ID" "$MCP_TOKEN_SHA256" "$DAILY_CALL_LIMIT" "$WRITE_POLICY" > "$envfile"
+          # Formularens token (kun create_case_from_form) kræver skriveadgang efter ADR-008.
+          # --env-vars-file erstatter alle variabler, så uden hashen har tjenesten ingen formularadgang.
+          if [[ -n "$INTAKE_TOKEN_SHA256" && "$WRITE_POLICY" == "adr008" ]]; then
+            printf 'INTAKE_TOKEN_SHA256: "%s"\nINTAKE_DAILY_LIMIT: "100"\n' "$INTAKE_TOKEN_SHA256" >> "$envfile"
+          fi
           # Output fra gcloud indeholder tjenestens URL og vises derfor kun ved fejl, filtreret.
           if ! gcloud run deploy "drive-mcp-$AREA" \
               --region="$REGION" \
@@ -171,6 +184,7 @@ jobs:
             echo "### drive-mcp-$AREA udrullet"
             echo "- Kode: \`$DRIVE_MCP_SHA\`"
             if [[ "$AREA" == "3kaffetilbud" ]]; then echo "- Skriveadgang: ADR-008 (WRITE_POLICY=adr008)"; fi
+            if [[ -n "$INTAKE_TOKEN_SHA256" ]]; then echo "- Formularadgang: ja (eget token, kun nye sager, højst 100 pr. døgn)"; fi
             echo "- \`/health\` = ok, \`/mcp\` uden token = 401"
             echo "- URL: se Cloud Shell: \`gcloud run services describe drive-mcp-$AREA --region=$REGION --format='value(status.url)'\`"
           } >> "$GITHUB_STEP_SUMMARY"
