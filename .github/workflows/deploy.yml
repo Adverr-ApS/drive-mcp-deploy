@@ -22,7 +22,7 @@ on:
       area:
         description: Forretningsområde
         type: choice
-        options: [consulting, 3kaffetilbud]
+        options: [consulting, 3kaffetilbud, holding]
 
 permissions: {}
 
