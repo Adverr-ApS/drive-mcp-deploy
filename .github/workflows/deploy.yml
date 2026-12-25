@@ -11,6 +11,8 @@
 #     variabel:  MCP_TOKEN_SHA256 (kun hashen; tokenet findes ikke på GitHub)
 #     variabel:  INTAKE_TOKEN_SHA256 (kun 3kaffetilbud: hashen af formularens token, der kun kan oprette
 #                nye sager; ADR-008 tilføjelse 2026-12-11 §2. Mangler den, udrulles uden formularadgang)
+#     variabel:  KEYWORD_TOKEN_SHA256 (kun 3kaffetilbud: hashen af søgeords-tokenet, der kun kan oprette nye
+#                ark i Indsigt/Søgeord; ADR-008 tilføjelse 2026-12-25. Mangler den, udrulles uden den adgang)
 #     secrets:   DRIVE_ID, DRIVE_MCP_DEPLOY_KEY (skrivebeskyttet deploy key til drive-mcp)
 # Ingen tredjeparts actions: kun git, ssh, curl, docker og gcloud fra runner-imaget.
 
@@ -53,6 +55,7 @@ jobs:
       DEPLOYER_SA: ${{ vars.DEPLOYER_SA }}
       MCP_TOKEN_SHA256: ${{ vars.MCP_TOKEN_SHA256 }}
       INTAKE_TOKEN_SHA256: ${{ vars.INTAKE_TOKEN_SHA256 }}
+      KEYWORD_TOKEN_SHA256: ${{ vars.KEYWORD_TOKEN_SHA256 }}
     steps:
       - name: Tjek konfiguration
         env:
@@ -68,6 +71,12 @@ jobs:
             [[ "$AREA" == "3kaffetilbud" ]] || { echo "INTAKE_TOKEN_SHA256 er kun tilladt for 3kaffetilbud"; exit 1; }
             [[ "$INTAKE_TOKEN_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "INTAKE_TOKEN_SHA256 er ikke 64 hex-tegn"; exit 1; }
             [[ "$INTAKE_TOKEN_SHA256" != "$MCP_TOKEN_SHA256" ]] || { echo "Formularens token skal være et andet end agentens"; exit 1; }
+          fi
+          if [[ -n "$KEYWORD_TOKEN_SHA256" ]]; then
+            [[ "$AREA" == "3kaffetilbud" ]] || { echo "KEYWORD_TOKEN_SHA256 er kun tilladt for 3kaffetilbud"; exit 1; }
+            [[ "$KEYWORD_TOKEN_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "KEYWORD_TOKEN_SHA256 er ikke 64 hex-tegn"; exit 1; }
+            [[ "$KEYWORD_TOKEN_SHA256" != "$MCP_TOKEN_SHA256" && "$KEYWORD_TOKEN_SHA256" != "$INTAKE_TOKEN_SHA256" ]] \
+              || { echo "Søgeords-tokenet skal være et andet end agentens og formularens"; exit 1; }
           fi
           [[ "$WIF_PROVIDER" =~ ^projects/[0-9]+/locations/global/workloadIdentityPools/github/providers/github-oidc$ ]] || { echo "WIF_PROVIDER er ikke sat korrekt"; exit 1; }
           [[ "$DEPLOYER_SA" == "drive-mcp-deployer@${PROJECT_ID}.iam.gserviceaccount.com" ]] || { echo "DEPLOYER_SA er ikke sat korrekt"; exit 1; }
@@ -95,6 +104,11 @@ jobs:
           if [[ "$AREA" == "consulting" ]]; then
             grep -q '"adr006"' src/drive_mcp/server.py \
               || { echo "DRIVE_MCP_SHA kender ikke WRITE_POLICY=adr006. Merg drive-mcp PR #6, og kør mf drive/fase2 consulting igen"; exit 1; }
+          fi
+          # Søgeords-tokenet kræver drive-mcp 0.7.0; en ældre kode ville ignorere det.
+          if [[ -n "$KEYWORD_TOKEN_SHA256" ]]; then
+            grep -q 'KEYWORD_TOKEN_SHA256' src/drive_mcp/server.py \
+              || { echo "DRIVE_MCP_SHA kender ikke søgeords-tokenet. Merg drive-mcp 0.7.0, og kør mf drive/fase2 3kaffetilbud igen"; exit 1; }
           fi
           grep -Eq '^FROM [^ ]+@sha256:[0-9a-f]{64}$' src/Dockerfile \
             || { echo "Dockerfile skal fastlåse basisimaget med digest"; exit 1; }
@@ -158,6 +172,10 @@ jobs:
           if [[ -n "$INTAKE_TOKEN_SHA256" && "$WRITE_POLICY" == "adr008" ]]; then
             printf 'INTAKE_TOKEN_SHA256: "%s"\nINTAKE_DAILY_LIMIT: "100"\n' "$INTAKE_TOKEN_SHA256" >> "$envfile"
           fi
+          # Søgeords-tokenet (kun create_keyword_sheet) kræver også skriveadgang efter ADR-008.
+          if [[ -n "$KEYWORD_TOKEN_SHA256" && "$WRITE_POLICY" == "adr008" ]]; then
+            printf 'KEYWORD_TOKEN_SHA256: "%s"\nKEYWORD_DAILY_LIMIT: "10"\n' "$KEYWORD_TOKEN_SHA256" >> "$envfile"
+          fi
           # Output fra gcloud indeholder tjenestens URL og vises derfor kun ved fejl, filtreret.
           if ! gcloud run deploy "drive-mcp-$AREA" \
               --region="$REGION" \
@@ -193,6 +211,7 @@ jobs:
             if [[ "$AREA" == "3kaffetilbud" ]]; then echo "- Skriveadgang: ADR-008 (WRITE_POLICY=adr008)"; fi
             if [[ "$AREA" == "consulting" ]]; then echo "- Skriveadgang: ADR-006 fase 4 (WRITE_POLICY=adr006, kun opret, kun kunder med skriv: ja)"; fi
             if [[ -n "$INTAKE_TOKEN_SHA256" ]]; then echo "- Formularadgang: ja (eget token, kun nye sager, højst 100 pr. døgn)"; fi
+            if [[ -n "$KEYWORD_TOKEN_SHA256" ]]; then echo "- Søgeordsark: ja (eget token, kun nye ark i Indsigt/Søgeord, højst 10 pr. døgn)"; fi
             echo "- \`/health\` = ok, \`/mcp\` uden token = 401"
             echo "- URL: se Cloud Shell: \`gcloud run services describe drive-mcp-$AREA --region=$REGION --format='value(status.url)'\`"
           } >> "$GITHUB_STEP_SUMMARY"
